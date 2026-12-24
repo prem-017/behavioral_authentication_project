@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Continuous Behavioral Authentication</title>
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  {% if browser_api_key %}
+  <meta name="behavioral-api-key" content="{{ browser_api_key }}">
+  {% endif %}
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Continuous Behavioral Authentication</h1>
+    </div>
+    <div class="status" role="status">
+      <span id="statusDot" aria-hidden="true"></span>
+      <span id="statusText">Monitoring available</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="controls" aria-labelledby="controlsTitle">
+      <h2 id="controlsTitle">Simulation controls</h2>
+      <label class="profile-selector" for="profileSelect" hidden>
+        Authenticate as participant
+        <select id="profileSelect"></select>
+      </label>
+      <div class="buttons">
+        <!-- Data attributes let app.js bind handlers without inline scripts. -->
+        <button class="primary" type="button" data-simulation-kind="legitimate">
+          Simulate legitimate user
+        </button>
+        <button class="danger" type="button" data-simulation-kind="impostor">
+          Simulate impostor
+        </button>
+        <button id="stopSimulationButton" type="button">Pause monitoring</button>
+      </div>
+    </section>
+
+    <section class="dashboard" aria-label="Authentication results">
+      <article class="card">
+        <h2>Anomaly score</h2>
+        <!-- Initialize the meter for assistive technology before the first result. -->
+        <div class="gauge" role="meter" aria-label="Anomaly score"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+             aria-valuetext="No score available">
+          <div id="gaugeFill"></div>
+          <span class="gauge-label"><span id="score">—</span><span aria-hidden="true">/ 100</span></span>
+        </div>
+        <p>Decision threshold: <strong id="threshold">—</strong></p>
+      </article>
+
+      <article class="card">
+        <h2>Current decision</h2>
+        <div id="decision" class="decision neutral" aria-live="polite">Waiting for behavior</div>
+      </article>
+
+      <article class="card">
+        <h2>Behavioral features</h2>
+        <div id="featureGrid" class="feature-grid"></div>
+      </article>
+    </section>
+
+    <section class="card" aria-labelledby="activityTitle">
+      <h2 id="activityTitle">Activity log</h2>
+      <div id="log" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <section id="lockOverlay" class="lock-overlay" role="alertdialog" aria-modal="true"
+           aria-labelledby="lockTitle" aria-describedby="lockMessage" hidden>
+    <div class="lock-card">
+      <h2 id="lockTitle">Session locked</h2>
+      <p id="lockMessage">Impostor behavior was detected. Verify legitimate behavior to restore access.</p>
+      <button id="unlockButton" class="primary" type="button">
+        Verify legitimate user and unlock
+      </button>
+    </div>
+  </section>
+</body>
+</html>
