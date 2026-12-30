@@ -10,13 +10,17 @@ from unittest.mock import patch
 import numpy as np
 import app as web_app
 from behavioral_model import BehavioralAutoencoder
-from train_public_dataset import extract_session_features, train_dataset
+from train_public_dataset import (
+    _read_cached_session_features,
+    extract_session_features,
+    train_dataset,
+)
 from model_store import read_verified_json
 
 class DatasetTrainingTests(unittest.TestCase):
     def setUp(self):
         self._old_key = os.environ.get("MODEL_MANIFEST_HMAC_KEY")
-        os.environ["MODEL_MANIFEST_HMAC_KEY"] = "unit-test-model-signing-key"
+        os.environ["MODEL_MANIFEST_HMAC_KEY"] = "unit-test-model-signing-key-0001"
 
     def tearDown(self):
         if self._old_key is None:
@@ -72,7 +76,7 @@ class DatasetTrainingTests(unittest.TestCase):
         self._write_sensor_file(preprocessed / "Accelerometer.csv")
         self._write_sensor_file(preprocessed / "Gyroscope.csv", gyroscope=True)
 
-    def test_extracts_five_features_from_full_windows(self):
+    def test_extracts_overlapping_versioned_features_from_windows(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             session = Path(temporary_dir)
             preprocessed = session / "preprocessed"
@@ -82,7 +86,7 @@ class DatasetTrainingTests(unittest.TestCase):
 
             features = extract_session_features(session, window_size=8)
 
-        self.assertEqual(features.shape, (10, 5))
+        self.assertEqual(features.shape, (19, 7))
         self.assertTrue((features >= 0).all())
 
     def test_reads_sensors_from_preprocessed_session_folder(self):
@@ -95,14 +99,36 @@ class DatasetTrainingTests(unittest.TestCase):
 
             features = extract_session_features(session, window_size=8)
 
-        self.assertEqual(features.shape, (10, 5))
+        self.assertEqual(features.shape, (19, 7))
+
+    def test_skips_session_with_invalid_timestamp_data(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            session = root / "participant_session_1"
+            preprocessed = session / "preprocessed"
+            preprocessed.mkdir(parents=True)
+            (preprocessed / "Accelerometer.csv").write_text(
+                "timestamp,x,y,z\n"
+                "2,1,1,1\n"
+                "1,1,1,1\n",
+                encoding="utf-8",
+            )
+
+            features = _read_cached_session_features(
+                session,
+                window_size=8,
+                stride=4,
+                cache_dir=root / "cache",
+            )
+
+        self.assertEqual(features.shape, (0, 7))
 
     def test_trains_and_writes_participant_profile_and_manifest(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
             dataset = root / "public_dataset"
             participant = dataset / "123456" / "123456"
-            for session_number in range(1, 4):
+            for session_number in range(1, 6):
                 session = participant / f"123456_session_{session_number}"
                 session.mkdir(parents=True)
                 preprocessed = session / "preprocessed"
@@ -113,7 +139,8 @@ class DatasetTrainingTests(unittest.TestCase):
 
             profiles = train_dataset(dataset, output, window_size=2)
             model_exists = (output / "123456.json").is_file()
-            model = BehavioralAutoencoder.from_json(read_verified_json(output / "123456.json"))
+            stored = read_verified_json(output / "123456.json")
+            model = BehavioralAutoencoder.from_json(stored["model"])
 
             manifest = read_verified_json(output / "profiles.json")
 
@@ -121,9 +148,12 @@ class DatasetTrainingTests(unittest.TestCase):
         self.assertEqual(profiles[0]["participant_id"], "123456")
         self.assertGreater(profiles[0]["training_windows"], 20)
         self.assertGreater(profiles[0]["validation_windows"], 0)
-        self.assertEqual(len(profiles[0]["evaluation_samples"][0]), 5)
+        self.assertGreater(profiles[0]["calibration_windows"], 0)
+        self.assertGreater(profiles[0]["test_windows"], 0)
+        self.assertEqual(profiles[0]["feature_schema_version"], "motion-window-v1")
         self.assertTrue(model_exists)
         self.assertIsInstance(model, BehavioralAutoencoder)
+        self.assertEqual(manifest["feature_schema_version"], "motion-window-v1")
         self.assertEqual(manifest["profiles"][0]["feature_names"][0], "accel_magnitude_mean")
 
     def test_api_samples_and_analyzes_a_selected_profile(self):
@@ -131,34 +161,55 @@ class DatasetTrainingTests(unittest.TestCase):
             root = Path(temporary_dir)
             dataset = root / "public_dataset"
             participant = dataset / "123456"
-            for session_number in range(1, 4):
+            for session_number in range(1, 6):
                 self._write_session(participant / f"123456_session_{session_number}")
             output = root / "trained_models"
             train_dataset(dataset, output, window_size=2)
-            model = BehavioralAutoencoder.from_json(read_verified_json(output / "123456.json"))
+            stored = read_verified_json(output / "123456.json")
+            model = BehavioralAutoencoder.from_json(stored["model"])
 
             with (
                 patch.object(web_app, "DATASET_MODELS_DIR", output),
                 patch.object(web_app, "DATASET_PROFILES_FILE", output / "profiles.json"),
+                patch.object(web_app, "app_environment", "development"),
+                patch.dict(web_app.app.config, {"SECRET_KEY": "test-session-secret"}),
                 patch.dict(os.environ, {"AUTH_API_KEYS_JSON": '{"test-key":"analyze"}'}),
+                patch.dict(os.environ, {"FLASK_ENV": "development"}),
             ):
                 web_app.DATASET_MODEL_CACHE.clear()
                 client = web_app.app.test_client()
-                headers = {"X-API-Key": "test-key"}
+                client.get("/")
+                headers = {}
                 profile_response = client.get("/api/profile", headers=headers)
                 self.assertEqual(
-                    profile_response.get_json()["model"],
-                    "Per-participant robust Mahalanobis profiles",
+                    profile_response.get_json()["profiles"][0]["participant_id"],
+                    "123456",
                 )
                 participant_profile = client.get("/api/profile?user_id=123456", headers=headers)
                 self.assertEqual(participant_profile.status_code, 200)
-                manifest = read_verified_json(output / "profiles.json")
-                sample = manifest["profiles"][0]["evaluation_samples"][0]
+                sample = {
+                    "accel_magnitude_mean": 1.0,
+                    "accel_magnitude_std": 0.1,
+                    "gyro_magnitude_mean": 1.0,
+                    "gyro_magnitude_std": 0.1,
+                    "accel_jerk_rms": 0.1,
+                    "accelerometer_missing": 0.0,
+                    "gyroscope_missing": 0.0,
+                }
+                mismatched_window_response = client.post("/api/analyze", json={
+                    "user_id": "123456",
+                    "feature_schema_version": "motion-window-v1",
+                    "window_size": 8,
+                    "features": sample,
+                }, headers=headers)
                 analysis_response = client.post("/api/analyze", json={
                     "user_id": "123456",
+                    "feature_schema_version": "motion-window-v1",
+                    "window_size": 2,
                     "features": sample,
                 }, headers=headers)
 
+        self.assertEqual(mismatched_window_response.status_code, 400)
         self.assertEqual(analysis_response.status_code, 200)
         self.assertEqual(
             set(analysis_response.get_json()["features"]),
@@ -168,6 +219,8 @@ class DatasetTrainingTests(unittest.TestCase):
                 "gyro_magnitude_mean",
                 "gyro_magnitude_std",
                 "accel_jerk_rms",
+                "accelerometer_missing",
+                "gyroscope_missing",
             },
         )
         self.assertEqual(

@@ -1,9 +1,11 @@
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, jsonify, render_template, request, session
 from werkzeug.exceptions import HTTPException
+import hashlib
 import json
 import os
 import numpy as np
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 import re
 from typing import Any, cast
@@ -12,6 +14,12 @@ from marshmallow import ValidationError
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from behavioral_model import BehavioralAutoencoder
+from feature_pipeline import (
+    DEFAULT_WINDOW_SIZE,
+    FEATURE_NAMES,
+    FEATURE_SCHEMA_VERSION,
+    extract_sensor_window_features,
+)
 from security import require_auth
 from validation import AnalyzeSchema, EnrollmentSchema
 from model_store import atomic_write_json, read_verified_json, ManifestIntegrityError
@@ -20,13 +28,18 @@ from profile_transaction import enrollment_transaction
 load_dotenv()
 
 app = Flask(__name__)
+app_environment = os.getenv("FLASK_ENV", "development")
 app.config.update(
-    SESSION_COOKIE_SECURE=os.getenv("FLASK_ENV") == "production",
+    SECRET_KEY=(
+        os.getenv("SESSION_SECRET_KEY")
+        if app_environment == "production"
+        else os.urandom(32)
+    ),
+    SESSION_COOKIE_SECURE=app_environment == "production",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Strict",
     MAX_CONTENT_LENGTH=int(os.getenv("MAX_REQUEST_BYTES", "1048576")),
 )
-app_environment = os.getenv("FLASK_ENV", "development")
 if app_environment == "production":
     ratelimit_storage_uri = os.getenv("RATELIMIT_STORAGE_URL", "memory://")
 else:
@@ -41,21 +54,23 @@ limiter = Limiter(
 
 BASE = Path(__file__).resolve().parent
 DB = BASE / "behavioral_profile.db"
-MODEL_FILE = BASE / "model.json"
+USER_MODELS_DIR = BASE / "user_profiles"
 DATASET_MODELS_DIR = BASE / "trained_models"
 DATASET_PROFILES_FILE = DATASET_MODELS_DIR / "profiles.json"
 DATASET_MODEL_CACHE = {}
-
-LEGACY_FEATURE_NAMES = [
-    "swipe_velocity", "tap_pressure", "stroke_curvature",
-    "hold_time", "orientation_micro_dynamics"
-]
+MIN_ENROLLMENT_SAMPLES = 20
+MIN_PROFILE_SAMPLES = 25
 
 def init_db():
-    with sqlite3.connect(DB) as con:
+    with closing(sqlite3.connect(DB)) as con, con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS feature_samples (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT,
+                device_id TEXT,
+                feature_schema_version TEXT,
+                features_json TEXT,
+                window_size INTEGER,
                 swipe_velocity REAL,
                 tap_pressure REAL,
                 stroke_curvature REAL,
@@ -65,6 +80,25 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        columns = {
+            row[1] for row in con.execute("PRAGMA table_info(feature_samples)")
+        }
+        additions = {
+            "user_id": "TEXT",
+            "device_id": "TEXT",
+            "feature_schema_version": "TEXT",
+            "features_json": "TEXT",
+            "window_size": "INTEGER",
+        }
+        for column, sql_type in additions.items():
+            if column not in columns:
+                con.execute(
+                    f"ALTER TABLE feature_samples ADD COLUMN {column} {sql_type}"
+                )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS feature_samples_user_created "
+            "ON feature_samples(user_id, created_at)"
+        )
 
 init_db()
 
@@ -81,6 +115,23 @@ def handle_unexpected_error(error):
     app.logger.exception("Unhandled API error")
     return jsonify({"ok": False, "error": "Internal server error"}), 500
 
+
+@app.get("/health/live")
+def liveness():
+    return jsonify({"ok": True})
+
+
+@app.get("/health/ready")
+def readiness():
+    try:
+        with closing(sqlite3.connect(DB)) as connection, connection:
+            connection.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        app.logger.exception("Readiness database check failed")
+        return jsonify({"ok": False, "error": "Database is not ready"}), 503
+    return jsonify({"ok": True})
+
+
 def legitimate_samples(n=400, seed=None):
     rng = np.random.default_rng(seed)
     mean = np.array([1.20, 0.56, 0.31, 0.42, 0.18])
@@ -88,46 +139,147 @@ def legitimate_samples(n=400, seed=None):
     x = rng.normal(mean, std, size=(n, 5))
     return np.clip(x, 0.001, None)
 
-def save_samples(x):
-    with sqlite3.connect(DB) as con:
-        con.executemany("""
-            INSERT INTO feature_samples
-            (swipe_velocity, tap_pressure, stroke_curvature, hold_time, orientation_micro_dynamics)
-            VALUES (?, ?, ?, ?, ?)
-        """, [tuple(row) for row in x])
+def user_model_path(user_id):
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("A verified user ID is required")
+    filename = hashlib.sha256(user_id.encode("utf-8")).hexdigest() + ".json"
+    return USER_MODELS_DIR / filename
 
-def load_samples():
-    with sqlite3.connect(DB) as con:
-        rows = con.execute("""
-            SELECT swipe_velocity, tap_pressure, stroke_curvature,
-                   hold_time, orientation_micro_dynamics
-            FROM feature_samples WHERE label='legitimate'
-        """).fetchall()
-    return np.array(rows, dtype=float) if rows else np.empty((0, 5))
 
-def train_model():
-    x = load_samples()
-    if len(x) < 20:
-        raise RuntimeError("Enrollment rejected: at least 20 genuine samples are required")
+def _profile_payload(model, window_size):
+    return {
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "feature_names": list(FEATURE_NAMES),
+        "window_size": window_size,
+        "model": model.to_json(),
+    }
 
-    model = BehavioralAutoencoder().fit(x)
-    atomic_write_json(MODEL_FILE, model.to_json())
-    return model, len(x)
 
-def get_model():
-    if MODEL_FILE.exists():
-        payload = read_verified_json(MODEL_FILE)
-        return BehavioralAutoencoder.from_json(payload)
-    return train_model()[0]
+def _model_from_profile(payload):
+    if (
+        payload.get("feature_schema_version") != FEATURE_SCHEMA_VERSION
+        or payload.get("feature_names") != list(FEATURE_NAMES)
+        or isinstance(payload.get("window_size"), bool)
+        or not isinstance(payload.get("window_size"), int)
+        or not 2 <= payload["window_size"] <= 100000
+        or not isinstance(payload.get("model"), dict)
+    ):
+        raise ManifestIntegrityError("Profile feature schema is incompatible")
+    return BehavioralAutoencoder.from_json(payload["model"])
+
+
+def save_samples(connection, x, user_id, device_id, window_size):
+    if (
+        isinstance(window_size, bool)
+        or not isinstance(window_size, int)
+        or not 2 <= window_size <= 100000
+    ):
+        raise ValueError("window_size must be an integer between 2 and 100000")
+    values = np.asarray(x, dtype=float)
+    if values.ndim != 2 or values.shape[1] != len(FEATURE_NAMES):
+        raise ValueError("Samples do not match the active feature schema")
+    device_id_hash = hashlib.sha256(device_id.encode("utf-8")).hexdigest()
+    connection.executemany(
+        """
+        INSERT INTO feature_samples
+        (user_id, device_id, feature_schema_version, features_json, window_size, label)
+        VALUES (?, ?, ?, ?, ?, 'legitimate')
+        """,
+        [
+            (
+                user_id,
+                device_id_hash,
+                FEATURE_SCHEMA_VERSION,
+                json.dumps(dict(zip(FEATURE_NAMES, row.tolist())), separators=(",", ":")),
+                window_size,
+            )
+            for row in values
+        ],
+    )
+
+
+def load_samples(user_id, connection=None, window_size=None):
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("A verified user ID is required")
+    owns_connection = connection is None
+    con = connection or sqlite3.connect(DB)
+    try:
+        rows = con.execute(
+            """
+            SELECT features_json
+            FROM feature_samples
+            WHERE user_id=? AND label='legitimate'
+              AND feature_schema_version=?
+              AND features_json IS NOT NULL
+              AND (? IS NULL OR window_size=?)
+            ORDER BY id
+            """,
+            (user_id, FEATURE_SCHEMA_VERSION, window_size, window_size),
+        ).fetchall()
+    finally:
+        if owns_connection:
+            con.close()
+
+    samples = []
+    for (encoded,) in rows:
+        try:
+            features = json.loads(encoded)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise RuntimeError("Stored profile feature data is invalid") from error
+        if not isinstance(features, dict) or set(features) != set(FEATURE_NAMES):
+            raise RuntimeError("Stored profile feature schema is invalid")
+        sample = np.asarray([features[name] for name in FEATURE_NAMES], dtype=float)
+        if not np.isfinite(sample).all():
+            raise RuntimeError("Stored profile contains non-finite values")
+        samples.append(sample)
+    return np.asarray(samples, dtype=float).reshape(-1, len(FEATURE_NAMES))
+
+
+def train_model(user_id, connection=None, window_size=DEFAULT_WINDOW_SIZE):
+    samples = load_samples(user_id, connection, window_size)
+    if len(samples) < MIN_PROFILE_SAMPLES:
+        raise RuntimeError(
+            f"At least {MIN_PROFILE_SAMPLES} samples are required to train and calibrate this profile"
+        )
+    split = max(20, int(len(samples) * 0.8))
+    split = min(split, len(samples) - 1)
+    model = BehavioralAutoencoder().fit(
+        samples[:split],
+        genuine_validation=samples[split:],
+    )
+    return model, len(samples)
+
+
+def get_model(user_id):
+    model_path = user_model_path(user_id)
+    if not model_path.is_file():
+        raise FileNotFoundError("No enrolled profile for this user")
+    payload = read_verified_json(model_path)
+    return _model_from_profile(payload), payload
+
+
+def get_user_window_size(user_id, connection=None):
+    owns_connection = connection is None
+    con = connection or sqlite3.connect(DB)
+    try:
+        rows = con.execute(
+            "SELECT DISTINCT window_size FROM feature_samples "
+            "WHERE user_id=? AND window_size IS NOT NULL",
+            (user_id,),
+        ).fetchall()
+    finally:
+        if owns_connection:
+            con.close()
+    sizes = {row[0] for row in rows}
+    if len(sizes) > 1:
+        raise RuntimeError("Profile contains samples from incompatible feature windows")
+    return next(iter(sizes), DEFAULT_WINDOW_SIZE)
 
 
 def load_dataset_manifest():
     if not DATASET_PROFILES_FILE.exists():
         return {"profiles": []}
-    try:
-        return read_verified_json(DATASET_PROFILES_FILE)
-    except ManifestIntegrityError:
-        return {"profiles": []}
+    return read_verified_json(DATASET_PROFILES_FILE)
 
 
 def get_dataset_profile(user_id):
@@ -140,6 +292,14 @@ def get_dataset_profile(user_id):
     )
     if profile is None:
         raise FileNotFoundError(f"No trained profile for participant {user_id}.")
+    if (
+        profile.get("feature_schema_version") != FEATURE_SCHEMA_VERSION
+        or profile.get("feature_names") != list(FEATURE_NAMES)
+        or isinstance(profile.get("window_size"), bool)
+        or not isinstance(profile.get("window_size"), int)
+        or not 2 <= profile["window_size"] <= 100000
+    ):
+        raise ManifestIntegrityError("Dataset profile feature schema is incompatible")
     return profile
 
 
@@ -154,51 +314,19 @@ def get_dataset_model(user_id):
         return cached[1], profile
 
     payload = read_verified_json(model_path)
-    model = BehavioralAutoencoder.from_json(payload)
+    if payload.get("window_size") != profile["window_size"]:
+        raise ManifestIntegrityError("Dataset model and manifest window sizes differ")
+    model = _model_from_profile(payload)
     DATASET_MODEL_CACHE[user_id] = (modified_at, model)
     return model, profile
 
 
-def preprocess(sensor_data):
-    """
-    Lightweight implementation of synchronization + noise filtering +
-    sliding-window preparation for this web prototype.
-    """
-    data = np.asarray(sensor_data, dtype=float)
-    if data.ndim != 2 or data.shape[1] < 3:
-        raise ValueError("sensor_data must be an Nx3 numeric array")
-
-    # Moving-average noise filtering.
-    kernel = np.ones(3) / 3
-    filtered = np.vstack([
-        np.convolve(data[:, i], kernel, mode="same") for i in range(3)
-    ]).T
-    return filtered
-
-def extract_features(accel, gyro, touch):
-    accel = preprocess(accel)
-    gyro = preprocess(gyro)
-
-    swipe_velocity = float(np.mean(np.linalg.norm(accel[:, :2], axis=1)))
-    tap_pressure = float(np.mean(touch.get("pressure", [0.55])))
-    stroke_curvature = float(np.std(np.diff(accel[:, 0])) + np.std(np.diff(accel[:, 1])))
-    hold_time = float(touch.get("hold_time", 0.42))
-    orientation_micro_dynamics = float(np.mean(np.linalg.norm(gyro, axis=1)))
-
-    return np.array([
-        swipe_velocity,
-        tap_pressure,
-        stroke_curvature,
-        hold_time,
-        orientation_micro_dynamics
-    ])
-
 @app.route("/")
 def index():
-    browser_api_key = None
-    if os.getenv("FLASK_ENV", "development") != "production":
-        browser_api_key = os.getenv("BEHAVIORAL_API_KEY", "dev-browser-key")
-    return render_template("index.html", browser_api_key=browser_api_key)
+    if app_environment == "production":
+        return jsonify({"ok": False, "error": "The simulation dashboard is development-only"}), 404
+    session["development_session"] = True
+    return render_template("index.html")
 
 @app.post("/api/enroll")
 @limiter.limit("10 per hour")
@@ -210,44 +338,70 @@ def enroll():
         return jsonify({"ok": False, "error": "Invalid enrollment payload", "details": error.messages}), 400
 
     user_id = payload["user_id"]
-    verified_identity = getattr(request, "auth_claims", {}).get("sub")
-    if verified_identity != user_id and "admin" not in getattr(request, "auth_claims", {}).get("roles", []):
+    claims = getattr(request, "auth_claims", {})
+    if user_id != claims.get("sub") and "admin" not in claims.get("roles", []):
         return jsonify({"ok": False, "error": "Identity does not match enrollment subject"}), 403
+    if app_environment == "production" and claims.get("device_id") != payload["device_id"]:
+        return jsonify({"ok": False, "error": "Device identity does not match verified claims"}), 403
 
-    # Enrollment windows must be captured from a verified authenticated device flow.
-    # Raw values are not synthetic; values are persisted only after validation above.
-    rows = []
-    for window in payload["windows"]:
-        values = window.get("features")
-        if not isinstance(values, list) or len(values) != 5:
-            return jsonify({"ok": False, "error": "Each window must contain exactly five features"}), 400
-        values = np.asarray(values, dtype=float)
-        if not np.isfinite(values).all() or np.min(values) < -1e6 or np.max(values) > 1e6:
-            return jsonify({"ok": False, "error": "Enrollment window contains invalid values"}), 400
-        rows.append(values)
+    rows = np.asarray(
+        [
+            [window["features"][name] for name in FEATURE_NAMES]
+            for window in payload["windows"]
+        ],
+        dtype=float,
+    )
+    if not np.isfinite(rows).all() or np.any(np.abs(rows) > 1e6):
+        return jsonify({"ok": False, "error": "Enrollment contains invalid feature values"}), 400
+
+    model_path = user_model_path(user_id)
+    sample_count = 0
 
     def db_write(connection):
-        connection.executemany("""
-            INSERT INTO feature_samples
-            (swipe_velocity, tap_pressure, stroke_curvature, hold_time, orientation_micro_dynamics)
-            VALUES (?, ?, ?, ?, ?)
-        """, [tuple(row) for row in rows])
+        existing_sizes = {
+            row[0]
+            for row in connection.execute(
+                "SELECT DISTINCT window_size FROM feature_samples "
+                "WHERE user_id=? AND window_size IS NOT NULL",
+                (user_id,),
+            ).fetchall()
+        }
+        if existing_sizes and existing_sizes != {payload["window_size"]}:
+            raise ValueError(
+                "Profile window size cannot change without deleting the existing profile"
+            )
+        save_samples(
+            connection,
+            rows,
+            user_id,
+            payload["device_id"],
+            payload["window_size"],
+        )
 
-    existing = load_samples()
-    training = np.vstack([existing, np.asarray(rows, dtype=float)]) if len(existing) else np.asarray(rows, dtype=float)
-    model = BehavioralAutoencoder().fit(training)
+    def model_write(path, connection):
+        nonlocal sample_count
+        sample_count = len(
+            load_samples(user_id, connection, payload["window_size"])
+        )
+        if sample_count >= MIN_PROFILE_SAMPLES:
+            model, sample_count = train_model(
+                user_id, connection, payload["window_size"]
+            )
+            atomic_write_json(
+                path, _profile_payload(model, payload["window_size"])
+            )
 
-    def model_write(model_path):
-        atomic_write_json(model_path, model.to_json())
-
-    with enrollment_transaction(DB, MODEL_FILE, db_write, model_write):
-        pass
-    count = len(training)
+    try:
+        with enrollment_transaction(DB, model_path, db_write, model_write):
+            pass
+    except ValueError as error:
+        return jsonify({"ok": False, "error": str(error)}), 409
     return jsonify({
         "ok": True,
         "message": "Verified-user behavioral profile enrolled.",
-        "samples_in_profile": count,
-        "features": LEGACY_FEATURE_NAMES
+        "samples_in_profile": sample_count,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "features": list(FEATURE_NAMES),
     })
 
 @app.post("/api/analyze")
@@ -261,49 +415,53 @@ def analyze():
     features = payload.get("features")
 
     if features is None:
-        # Optional raw data route.
-        accel = payload.get("accelerometer")
-        gyro = payload.get("gyroscope")
-        touch_events = payload.get("touch_events", [])
-        touch: dict[str, Any] = {}
-        if isinstance(touch_events, list):
-            pressures = [
-                event["pressure"] for event in touch_events
-                if isinstance(event, dict) and isinstance(event.get("pressure"), (int, float))
-            ]
-            timestamps = [
-                event["timestamp_ms"] for event in touch_events
-                if isinstance(event, dict) and isinstance(event.get("timestamp_ms"), (int, float))
-            ]
-            if pressures:
-                touch["pressure"] = pressures
-            if len(timestamps) >= 2:
-                touch["hold_time"] = max(0.0, (timestamps[-1] - timestamps[0]) / 1000.0)
-        if accel is None or gyro is None:
-            return jsonify({"ok": False, "error": "Provide features or accelerometer + gyroscope data."}), 400
-        features = extract_features(accel, gyro, touch).tolist()
+        try:
+            features = extract_sensor_window_features(
+                payload.get("accelerometer"),
+                payload.get("gyroscope"),
+                expected_window_size=payload["window_size"],
+            )
+        except (TypeError, ValueError) as error:
+            return jsonify({"ok": False, "error": str(error)}), 400
 
     try:
-        x = np.asarray(features, dtype=float).reshape(1, -1)
+        x = np.asarray([features[name] for name in FEATURE_NAMES], dtype=float).reshape(1, -1)
     except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "Features must be numeric"}), 400
-    if not np.isfinite(x).all() or np.min(x) < -1e6 or np.max(x) > 1e6:
+        return jsonify({"ok": False, "error": "Features must match the active schema"}), 400
+    if not np.isfinite(x).all() or np.any(np.abs(x) > 1e6):
         return jsonify({"ok": False, "error": "Features contain invalid values"}), 400
-    if x.shape[1] != 5:
-        return jsonify({"ok": False, "error": "Exactly 5 features are required."}), 400
 
-    user_id = payload.get("user_id")
-    if user_id is not None:
+    claims = getattr(request, "auth_claims", {})
+    subject = claims.get("sub")
+    requested_user_id = payload.get("user_id", subject)
+    if not isinstance(requested_user_id, str) or not requested_user_id:
+        return jsonify({"ok": False, "error": "Authenticated subject is required"}), 401
+    public_demo_profile = app_environment != "production" and requested_user_id.isdigit()
+    if (
+        requested_user_id != subject
+        and "admin" not in claims.get("roles", [])
+        and not public_demo_profile
+    ):
+        return jsonify({"ok": False, "error": "Cannot access another user's profile"}), 403
+
+    if public_demo_profile:
         try:
-            model, profile = get_dataset_model(user_id)
+            model, profile = get_dataset_model(requested_user_id)
         except ValueError as error:
             return jsonify({"ok": False, "error": str(error)}), 400
         except FileNotFoundError as error:
             return jsonify({"ok": False, "error": str(error)}), 404
         feature_names = profile["feature_names"]
+        if payload["window_size"] != profile["window_size"]:
+            return jsonify({"ok": False, "error": "Feature window size does not match the trained profile"}), 400
     else:
-        model = get_model()
-        feature_names = LEGACY_FEATURE_NAMES
+        try:
+            model, profile = get_model(requested_user_id)
+        except FileNotFoundError:
+            return jsonify({"ok": False, "error": "No enrolled profile for this user"}), 404
+        if payload["window_size"] != profile["window_size"]:
+            return jsonify({"ok": False, "error": "Feature window size does not match the trained profile"}), 400
+        feature_names = list(FEATURE_NAMES)
 
     prediction = int(model.predict(x)[0])     # 1 legitimate, -1 anomaly
     raw_score = float(model.decision_function(x)[0])
@@ -318,6 +476,7 @@ def analyze():
         "raw_model_score": raw_score,
         "anomaly_score": round(anomaly_score, 2),
         "threshold": threshold,
+        "window_size": profile["window_size"],
         "decision": "IMPOSTOR DETECTED" if impostor else "LEGITIMATE USER",
         "access": not impostor
     })
@@ -326,7 +485,18 @@ def analyze():
 @limiter.limit("5 per hour")
 @require_auth("admin")
 def update_model():
-    _, count = train_model()
+    claims = getattr(request, "auth_claims", {})
+    user_id = request.args.get("user_id", claims.get("sub"))
+    if user_id != claims.get("sub") and "admin" not in claims.get("roles", []):
+        return jsonify({"ok": False, "error": "Cannot update another user's profile"}), 403
+    try:
+        window_size = get_user_window_size(user_id)
+        model, count = train_model(user_id, window_size=window_size)
+    except RuntimeError as error:
+        return jsonify({"ok": False, "error": str(error)}), 409
+    atomic_write_json(
+        user_model_path(user_id), _profile_payload(model, window_size)
+    )
     return jsonify({
         "ok": True,
         "message": "Periodic model update completed.",
@@ -336,11 +506,33 @@ def update_model():
 @app.get("/api/profile")
 @require_auth("analyze")
 def profile():
-    manifest = load_dataset_manifest()
-    user_id = request.args.get("user_id")
-    if user_id is not None:
+    claims = getattr(request, "auth_claims", {})
+    user_id = request.args.get("user_id", claims.get("sub"))
+    public_demo_profile = app_environment != "production" and user_id.isdigit()
+    if (
+        user_id != claims.get("sub")
+        and "admin" not in claims.get("roles", [])
+        and not public_demo_profile
+    ):
+        return jsonify({"ok": False, "error": "Cannot access another user's profile"}), 403
+
+    if app_environment != "production" and user_id == "development-browser":
+        manifest = load_dataset_manifest()
+        return jsonify({
+            "ok": True,
+            "profiles": [
+                {
+                    "participant_id": item["participant_id"],
+                    "window_size": item["window_size"],
+                }
+                for item in manifest["profiles"]
+                if item.get("feature_schema_version") == FEATURE_SCHEMA_VERSION
+            ],
+        })
+
+    if public_demo_profile:
         try:
-            model, _ = get_dataset_model(user_id)
+            model, dataset_profile = get_dataset_model(user_id)
         except ValueError as error:
             return jsonify({"ok": False, "error": str(error)}), 400
         except FileNotFoundError as error:
@@ -349,33 +541,57 @@ def profile():
             "ok": True,
             "participant_id": user_id,
             "threshold": round(model.score_threshold, 2),
+            "window_size": dataset_profile["window_size"],
         })
 
+    model_path = user_model_path(user_id)
+    model_ready = model_path.is_file()
+    profile_payload = None
+    if model_ready:
+        profile_payload = read_verified_json(model_path)
+        _model_from_profile(profile_payload)
+    window_size = (
+        profile_payload["window_size"]
+        if profile_payload is not None
+        else get_user_window_size(user_id)
+    )
     return jsonify({
-        "samples_in_profile": int(len(load_samples())),
-        "model_ready": MODEL_FILE.exists(),
-        "model": (
-            "Per-participant robust Mahalanobis profiles"
-            if manifest["profiles"]
-            else "Neural autoencoder (one-class reconstruction anomaly detection)"
-        ),
-        "profiles": [
-            {
-                "participant_id": item["participant_id"],
-                "training_windows": item["training_windows"],
-                "validation_windows": item["validation_windows"],
-                "genuine_acceptance_rate": item.get("genuine_acceptance_rate"),
-                "impostor_acceptance_rate": item.get("impostor_acceptance_rate"),
-            }
-            for item in manifest["profiles"]
-        ],
+        "ok": True,
+        "samples_in_profile": int(len(load_samples(user_id, window_size=window_size))),
+        "model_ready": model_ready,
+        "model": "Shrinkage-Mahalanobis behavioral profile",
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "window_size": window_size,
     })
+
+
+@app.delete("/api/profile")
+@require_auth("analyze")
+def delete_profile():
+    claims = getattr(request, "auth_claims", {})
+    user_id = claims.get("sub")
+    model_path = user_model_path(user_id)
+    with closing(sqlite3.connect(DB)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM feature_samples WHERE user_id=?", (user_id,))
+        connection.commit()
+    try:
+        model_path.unlink(missing_ok=True)
+    except OSError:
+        app.logger.exception("Could not remove profile model for authenticated user")
+        return jsonify({"ok": False, "error": "Profile data was deleted but model cleanup failed"}), 500
+    return jsonify({"ok": True, "message": "Profile samples and model deleted"})
 
 
 if __name__ == "__main__":
     init_db()
     if os.getenv("FLASK_ENV") == "production":
         raise RuntimeError("Use Gunicorn or Waitress instead of the Flask development server")
-    host = os.getenv("FLASK_HOST", "0.0.0.0")
+    host = os.getenv("FLASK_HOST", "127.0.0.1")
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        if os.getenv("ALLOW_EXTERNAL_BIND") != "1":
+            raise RuntimeError(
+                "External development binds require ALLOW_EXTERNAL_BIND=1"
+            )
     port = int(os.getenv("FLASK_PORT", "5000"))
     app.run(debug=False, host=host, port=port)

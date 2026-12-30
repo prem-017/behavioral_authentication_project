@@ -1,4 +1,3 @@
-import multiprocessing
 import os
 
 bind = os.getenv("BIND", "127.0.0.1:8000")
@@ -16,3 +15,9 @@ secure_scheme_headers = {"X-FORWARDED-PROTOCOL": "ssl", "X-FORWARDED-PROTO": "ht
 preload_app = True
 max_requests = 1000
 max_requests_jitter = 100
+
+
+def on_starting(server):
+    from security import validate_production_config
+
+    validate_production_config()

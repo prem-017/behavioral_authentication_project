@@ -10,6 +10,7 @@ model.json
 public_dataset/
 trained_models/
 trained_profiles/
+user_profiles/
 
 # Python environments and caches
 .venv/

@@ -18,9 +18,17 @@ def read_timestamped_csv(path, required_axes=("x", "y", "z")):
     rows = []
     with path.open("r", encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
+        timestamp_columns = {
+            "timestamp", "timestamp_ms", "TimeStamp", "relative_time_ms"
+        }
+        has_timestamp_column = bool(
+            set(reader.fieldnames or ()) & timestamp_columns
+        )
         for row_index, row in enumerate(reader):
             timestamp = _timestamp(row)
             if timestamp is None:
+                if has_timestamp_column:
+                    raise ValueError(f"Invalid timestamp in {path} at row {row_index + 2}")
                 timestamp = float(row_index)
             try:
                 vector = np.array([float(row[axis]) for axis in required_axes], dtype=float)
@@ -28,6 +36,8 @@ def read_timestamped_csv(path, required_axes=("x", "y", "z")):
                 continue
             if timestamp is None or not np.isfinite(vector).all() or not np.isfinite(timestamp):
                 continue
+            if rows and timestamp <= rows[-1][0]:
+                raise ValueError(f"Timestamps must be strictly increasing in {path}")
             rows.append((timestamp, vector))
     return rows
 

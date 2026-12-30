@@ -2,14 +2,10 @@ let timer = null;
 let mode = null;
 let profiles = [];
 let activeProfileId = null;
+let activeWindowSize = 256;
 let isLocked = false;
 let consecutiveAnomalies = 0;
 const ANOMALY_LOCK_THRESHOLD = 1;
-
-const apiKeyMeta = document.querySelector('meta[name="behavioral-api-key"]');
-if (apiKeyMeta?.content) {
-  window.BEHAVIORAL_API_KEY = apiKeyMeta.content;
-}
 
 const featureLabels = {
   accel_magnitude_mean: "Acceleration Magnitude Mean",
@@ -17,11 +13,8 @@ const featureLabels = {
   gyro_magnitude_mean: "Gyroscope Magnitude Mean",
   gyro_magnitude_std: "Gyroscope Magnitude Variation",
   accel_jerk_rms: "Acceleration Jerk RMS",
-  swipe_velocity: "Swipe Velocity",
-  tap_pressure: "Tap Pressure",
-  stroke_curvature: "Stroke Curvature",
-  hold_time: "Hold Time",
-  orientation_micro_dynamics: "Orientation Dynamics"
+  accelerometer_missing: "Accelerometer Missing",
+  gyroscope_missing: "Gyroscope Missing"
 };
 
 function log(message) {
@@ -36,8 +29,6 @@ function authHeaders() {
   const headers = {};
   if (window.BEHAVIORAL_AUTH_TOKEN) {
     headers.Authorization = "Bearer " + window.BEHAVIORAL_AUTH_TOKEN;
-  } else if (window.BEHAVIORAL_API_KEY) {
-    headers["X-API-Key"] = window.BEHAVIORAL_API_KEY;
   }
   return headers;
 }
@@ -64,31 +55,38 @@ function randomNormal(mean, std) {
 }
 
 function makeFeatures(kind) {
-  const legit = [1.20, 0.56, 0.31, 0.42, 0.18];
-  const legitStd = [0.16, 0.07, 0.08, 0.09, 0.05];
-  const imp = [2.15, 0.23, 0.82, 0.91, 0.62];
-  const impStd = [0.30, 0.10, 0.15, 0.15, 0.12];
+  const legit = [1.20, 0.16, 0.31, 0.05, 0.08, 0, 0];
+  const legitStd = [0.16, 0.05, 0.08, 0.02, 0.04, 0, 0];
+  const imp = [2.15, 0.35, 0.82, 0.24, 0.30, 0, 0];
+  const impStd = [0.30, 0.10, 0.15, 0.08, 0.12, 0, 0];
   const means = kind === "legitimate" ? legit : imp;
   const stds = kind === "legitimate" ? legitStd : impStd;
-  return means.map((m, i) => Math.max(0.001, randomNormal(m, stds[i])));
+  return means.map((m, i) => (i >= 5 ? 0 : Math.max(0.001, randomNormal(m, stds[i]))));
 }
 
 async function analyze(kind, unlockAttempt = false) {
   if (isLocked && !unlockAttempt) return;
-  const features = makeFeatures(kind);
+  const values = makeFeatures(kind);
+  const featureNames = [
+    "accel_magnitude_mean",
+    "accel_magnitude_std",
+    "gyro_magnitude_mean",
+    "gyro_magnitude_std",
+    "accel_jerk_rms",
+    "accelerometer_missing",
+    "gyroscope_missing"
+  ];
+  const features = Object.fromEntries(featureNames.map((name, index) => [name, values[index]]));
   const sampledFrom = null;
-  const payload = {features};
+  const payload = {
+    feature_schema_version: "motion-window-v1",
+    window_size: activeWindowSize,
+    features
+  };
   if (activeProfileId) payload.user_id = activeProfileId;
-  const headers = {"Content-Type": "application/json"};
-  const authToken = window.BEHAVIORAL_AUTH_TOKEN;
-  if (authToken) {
-    headers.Authorization = "Bearer " + authToken;
-  } else if (window.BEHAVIORAL_API_KEY) {
-    headers["X-API-Key"] = window.BEHAVIORAL_API_KEY;
-  }
   const res = await fetch("/api/analyze", {
     method: "POST",
-    headers,
+    headers: {"Content-Type": "application/json", ...authHeaders()},
     body: JSON.stringify(payload)
   });
   const data = await readJson(res);
@@ -235,6 +233,7 @@ async function loadProfiles() {
     selector.appendChild(option);
   });
   activeProfileId = profiles.length ? profiles[0].participant_id : null;
+  activeWindowSize = profiles.length ? profiles[0].window_size : 256;
   selector.addEventListener("change", () => {
     activeProfileId = selector.value;
     log(`Selected participant ${activeProfileId}.`);
@@ -251,6 +250,7 @@ async function updateProfileThreshold() {
   const data = await readJson(response);
   if (!response.ok) throw new Error(data.error || "Could not load participant threshold.");
   document.getElementById("threshold").textContent = data.threshold.toFixed(2);
+  activeWindowSize = data.window_size;
 }
 
 loadProfiles().catch(error => log(`Profile loading failed: ${error.message}`));

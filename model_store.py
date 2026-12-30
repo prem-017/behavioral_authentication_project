@@ -15,6 +15,8 @@ def _manifest_key():
     key = os.getenv("MODEL_MANIFEST_HMAC_KEY")
     if not key:
         raise RuntimeError("MODEL_MANIFEST_HMAC_KEY is required in production")
+    if len(key.encode("utf-8")) < 32:
+        raise RuntimeError("MODEL_MANIFEST_HMAC_KEY must be at least 32 bytes")
     return key.encode("utf-8")
 
 
@@ -33,7 +35,12 @@ def signed_payload(payload):
 
 
 def verify_signed_payload(envelope):
-    if not isinstance(envelope, dict) or envelope.get("algorithm") != "HMAC-SHA256":
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("algorithm") != "HMAC-SHA256"
+        or not isinstance(envelope.get("body"), dict)
+        or not isinstance(envelope.get("signature"), str)
+    ):
         raise ManifestIntegrityError("Invalid model manifest format")
     body = json.dumps(envelope["body"], sort_keys=True, separators=(",", ":")).encode("utf-8")
     expected = hmac.new(_manifest_key(), body, hashlib.sha256).hexdigest()
@@ -61,7 +68,10 @@ def read_verified_json(path):
         envelope = json.load(source)
     payload = verify_signed_payload(envelope)
     if "model_file" in payload:
-        model_path = path.parent / payload["model_file"]
+        model_file = payload["model_file"]
+        if not isinstance(model_file, str) or Path(model_file).name != model_file:
+            raise ManifestIntegrityError("Invalid model file path in manifest")
+        model_path = path.parent / model_file
         actual = sha256(model_path)
         expected = payload.get("model_sha256")
         if not isinstance(expected, str) or not hmac.compare_digest(actual, expected):
