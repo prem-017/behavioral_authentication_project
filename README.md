@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Continuous Behavioral Authentication for Smartphones
 
 ## Features
@@ -234,3 +235,7 @@ public_dataset/
 ### Observed inspection result
 
 An inspection of the included dataset found 100 participant directories and 2247 directories containing a `preprocessed` session folder. It found 2246 complete Accelerometer, Gyroscope, Magnetometer, Activity and OneFingerTouchEvent files; KeyPressEvent, PinchEvent, ScrollEvent and StrokeEvent contain placeholder or empty files in some sessions. Modality-specific feature extraction is therefore conditional on the real schema and usable rows.
+=======
+# behavioral_authentication_project
+Continuous behavioral authentication prototype for smartphones using simulated sensor/touch input, user-specific neural autoencoders, and anomaly detection.
+>>>>>>> 95ef166329c902a54653bccb820ac4479a856e41
