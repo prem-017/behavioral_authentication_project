@@ -12,6 +12,12 @@
 
 ## Run
 
+Raw behavioral data, the SQLite profile database, trained profiles/models, and
+local environment files are intentionally excluded from Git. Obtain and place
+the dataset under `public_dataset/` only if its license and consent terms permit
+your use; copy `.env.example` to `.env` for local configuration. Do not commit
+real credentials or participant data.
+
 ```bash
 pip install -r requirements.txt
 python train_public_dataset.py
